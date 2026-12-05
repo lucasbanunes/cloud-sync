@@ -1,0 +1,1037 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# cloud-sync: Single-entrypoint manual bidirectional rclone bisync CLI.
+# Invoked as:
+#   cloud-sync <subcommand> [args...]
+
+CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/cloud-sync"
+CONFIG_FILE="$CONFIG_DIR/config.env"
+TARGETS_FILE="$CONFIG_DIR/targets.tsv"
+BIN_DIR="${CLOUD_SYNC_BIN_DIR:-$HOME/.local/bin}"
+
+# Global configuration defaults (overridden by config.env)
+RETENTION_DAYS="30"
+MAX_DELETE="20"
+CHECK_FILENAME="RCLONE_TEST"
+BACKUP_ROOT="${XDG_DATA_HOME:-$HOME/.local/share}/cloud-sync-backups"
+LOCK_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/cloud-sync"
+
+# Loaded targets (populated by load_targets)
+declare -a TARGET_NAMES=()
+declare -A TARGET_REMOTES=()
+declare -A TARGET_LOCALS=()
+declare -A TARGET_RAW_LOCALS=()
+
+# Outcome of the most recent run_target_sync call: OK | CONFLICT | ERROR
+LAST_SYNC_STATUS="OK"
+
+die() {
+  printf 'Error: %s\n' "$*" >&2
+  exit 1
+}
+
+err() {
+  printf 'Error: %s\n' "$*" >&2
+}
+
+warn() {
+  printf 'Warning: %s\n' "$*" >&2
+}
+
+info() {
+  printf '%s\n' "$*"
+}
+
+strip_quotes() {
+  local val="$1"
+  if [[ "$val" =~ ^\"(.*)\"$ ]]; then
+    printf '%s' "${BASH_REMATCH[1]}"
+  elif [[ "$val" =~ ^\'(.*)\'$ ]]; then
+    printf '%s' "${BASH_REMATCH[1]}"
+  else
+    printf '%s' "$val"
+  fi
+}
+
+expand_path_vars() {
+  local val="$1"
+  local xdg_data="${XDG_DATA_HOME:-$HOME/.local/share}"
+  local xdg_cache="${XDG_CACHE_HOME:-$HOME/.cache}"
+  local xdg_config="${XDG_CONFIG_HOME:-$HOME/.config}"
+
+  val="${val//\$\{XDG_DATA_HOME:-\$HOME\/.local\/share\}/$xdg_data}"
+  val="${val//\$\{XDG_CACHE_HOME:-\$HOME\/.cache\}/$xdg_cache}"
+  val="${val//\$\{XDG_CONFIG_HOME:-\$HOME\/.config\}/$xdg_config}"
+  val="${val//\$\{XDG_DATA_HOME\}/$xdg_data}"
+  val="${val//\$XDG_DATA_HOME/$xdg_data}"
+  val="${val//\$\{XDG_CACHE_HOME\}/$xdg_cache}"
+  val="${val//\$XDG_CACHE_HOME/$xdg_cache}"
+  val="${val//\$\{XDG_CONFIG_HOME\}/$xdg_config}"
+  val="${val//\$XDG_CONFIG_HOME/$xdg_config}"
+  val="${val//\$\{HOME\}/$HOME}"
+  val="${val//\$HOME/$HOME}"
+
+  if [[ "$val" == "~" ]]; then
+    val="$HOME"
+  elif [[ "$val" == "~/"* ]]; then
+    val="$HOME/${val#\~/}"
+  fi
+
+  printf '%s' "$val"
+}
+
+expand_local_path() {
+  local val="$1"
+  val="${val//\$\{HOME\}/$HOME}"
+  val="${val//\$HOME/$HOME}"
+  if [[ "$val" == "~" ]]; then
+    val="$HOME"
+  elif [[ "$val" == "~/"* ]]; then
+    val="$HOME/${val#\~/}"
+  fi
+  printf '%s' "$val"
+}
+
+load_config() {
+  if [[ ! -f "$CONFIG_FILE" ]]; then
+    return 0
+  fi
+
+  local line_no=0
+  local raw_line line key val
+  while IFS= read -r raw_line || [[ -n "$raw_line" ]]; do
+    line_no=$((line_no + 1))
+    line="${raw_line%$'\r'}"
+    # Skip blank lines and comments
+    if [[ "$line" =~ ^[[:space:]]*$ || "$line" =~ ^[[:space:]]*# ]]; then
+      continue
+    fi
+    if [[ ! "$line" =~ ^[[:space:]]*([A-Za-z_][A-Za-z0-9_]*)=(.*)$ ]]; then
+      die "Invalid syntax in $CONFIG_FILE at line $line_no: $line"
+    fi
+    key="${BASH_REMATCH[1]}"
+    val="${BASH_REMATCH[2]}"
+    # Trim leading/trailing whitespace around value before unquoting
+    val="${val#"${val%%[![:space:]]*}"}"
+    val="${val%"${val##*[![:space:]]}"}"
+    val="$(strip_quotes "$val")"
+
+    case "$key" in
+      RETENTION_DAYS)
+        RETENTION_DAYS="$val"
+        ;;
+      MAX_DELETE)
+        MAX_DELETE="$val"
+        ;;
+      CHECK_FILENAME)
+        CHECK_FILENAME="$val"
+        ;;
+      BACKUP_ROOT)
+        BACKUP_ROOT="$(expand_path_vars "$val")"
+        ;;
+      LOCK_DIR)
+        LOCK_DIR="$(expand_path_vars "$val")"
+        ;;
+      *)
+        warn "Ignoring unknown config key '$key' in $CONFIG_FILE (line $line_no)."
+        ;;
+    esac
+  done < "$CONFIG_FILE"
+
+  if [[ ! "$RETENTION_DAYS" =~ ^[0-9]+$ ]]; then
+    die "Invalid RETENTION_DAYS='$RETENTION_DAYS' in $CONFIG_FILE (must be a non-negative integer)."
+  fi
+  if [[ ! "$MAX_DELETE" =~ ^[0-9]+$ ]] || (( MAX_DELETE > 100 )); then
+    die "Invalid MAX_DELETE='$MAX_DELETE' in $CONFIG_FILE (must be an integer 0-100)."
+  fi
+  if [[ -z "$CHECK_FILENAME" || "$CHECK_FILENAME" == *"/"* ]]; then
+    die "Invalid CHECK_FILENAME='$CHECK_FILENAME' in $CONFIG_FILE."
+  fi
+  if [[ -z "$BACKUP_ROOT" || "$BACKUP_ROOT" == "/" ]]; then
+    die "Unsafe BACKUP_ROOT='$BACKUP_ROOT' in $CONFIG_FILE."
+  fi
+  if [[ -z "$LOCK_DIR" || "$LOCK_DIR" == "/" ]]; then
+    die "Unsafe LOCK_DIR='$LOCK_DIR' in $CONFIG_FILE."
+  fi
+}
+
+validate_target_name() {
+  local name="$1"
+  if [[ -z "$name" ]]; then
+    die "Target name cannot be empty."
+  fi
+  if [[ "$name" == "all" ]]; then
+    die "Target name 'all' is reserved."
+  fi
+  if [[ ! "$name" =~ ^[a-z0-9][a-z0-9._-]*$ ]]; then
+    die "Invalid target name '$name'. Allowed pattern: ^[a-z0-9][a-z0-9._-]*$."
+  fi
+}
+
+validate_remote_spec() {
+  local remote_spec="$1"
+  if [[ -z "$remote_spec" || "$remote_spec" != *:* || -z "${remote_spec%%:*}" ]]; then
+    die "Invalid remote specification '$remote_spec'. Expected rclone 'remote:path' syntax."
+  fi
+  if [[ "$remote_spec" == *$'\t'* || "$remote_spec" == *$'\n'* ]]; then
+    die "Remote specification cannot contain tabs or newlines."
+  fi
+}
+
+load_targets() {
+  TARGET_NAMES=()
+  TARGET_REMOTES=()
+  TARGET_LOCALS=()
+  TARGET_RAW_LOCALS=()
+
+  if [[ ! -f "$TARGETS_FILE" ]]; then
+    return 0
+  fi
+
+  local line_no=0
+  local raw_line line name remote_spec local_path extra
+  while IFS= read -r raw_line || [[ -n "$raw_line" ]]; do
+    line_no=$((line_no + 1))
+    line="${raw_line%$'\r'}"
+    if [[ "$line" =~ ^[[:space:]]*$ || "$line" =~ ^[[:space:]]*# ]]; then
+      continue
+    fi
+
+    extra=""
+    IFS=$'\t' read -r name remote_spec local_path extra <<< "$line"
+    if [[ -z "$name" || -z "$remote_spec" || -z "$local_path" || -n "$extra" ]]; then
+      die "Malformed entry in $TARGETS_FILE at line $line_no (expected 3 tab-separated columns: <name> <remote_spec> <local_path>)."
+    fi
+
+    validate_target_name "$name"
+    validate_remote_spec "$remote_spec"
+
+    if [[ -n "${TARGET_REMOTES[$name]+x}" ]]; then
+      die "Duplicate target '$name' in $TARGETS_FILE at line $line_no."
+    fi
+
+    TARGET_NAMES+=("$name")
+    TARGET_REMOTES["$name"]="$remote_spec"
+    TARGET_RAW_LOCALS["$name"]="$local_path"
+    TARGET_LOCALS["$name"]="$(expand_local_path "$local_path")"
+  done < "$TARGETS_FILE"
+}
+
+usage_main() {
+  cat <<'EOF'
+Usage:
+  cloud-sync sync <target> [--init] [--dry-run|-n] [--verbose|-v]
+  cloud-sync all [--dry-run|-n] [--verbose|-v]
+  cloud-sync add <name> <remote_spec> <local_path>
+  cloud-sync list
+  cloud-sync clean-backups [--yes|-y] [--dry-run|-n] [<target>]
+  cloud-sync uninstall [--purge] [--yes|-y] [--dry-run|-n]
+  cloud-sync --help
+
+Configuration files:
+  ~/.config/cloud-sync/config.env
+  ~/.config/cloud-sync/targets.tsv
+EOF
+}
+
+usage_sync() {
+  local target="${1:-<target>}"
+  cat <<EOF
+Usage: cloud-sync sync $target [--init] [--dry-run|-n] [--verbose|-v] [--help|-h]
+
+Options:
+  --init          Bootstrap first-time bisync (create $CHECK_FILENAME sentinel and run --resync)
+  --dry-run, -n   Preview changes without modifying files or pruning backups
+  --verbose, -v   Enable verbose rclone output
+  --help, -h      Show this help message
+EOF
+}
+
+usage_all() {
+  cat <<'EOF'
+Usage: cloud-sync all [--dry-run|-n] [--verbose|-v] [--help|-h]
+
+Syncs all targets registered in ~/.config/cloud-sync/targets.tsv sequentially,
+continuing on individual target errors and printing a final status summary.
+
+Options:
+  --dry-run, -n   Preview changes without modifying files or pruning backups
+  --verbose, -v   Enable verbose rclone output
+  --help, -h      Show this help message
+EOF
+}
+
+cmd_list() {
+  if (( $# > 0 )); then
+    case "$1" in
+      -h|--help)
+        info "Usage: cloud-sync list"
+        return 0
+        ;;
+      *)
+        die "Unknown option for 'list': $1"
+        ;;
+    esac
+  fi
+
+  load_targets
+  if (( ${#TARGET_NAMES[@]} == 0 )); then
+    info "No targets configured in $TARGETS_FILE."
+    info "Add one with: cloud-sync add <name> <remote:path> <local_path>"
+    return 0
+  fi
+
+  printf '%-18s %-36s %s\n' "TARGET" "REMOTE" "LOCAL PATH"
+  printf '%-18s %-36s %s\n' "------" "------" "----------"
+  local name
+  for name in "${TARGET_NAMES[@]}"; do
+    printf '%-18s %-36s %s\n' "$name" "${TARGET_REMOTES[$name]}" "${TARGET_LOCALS[$name]}"
+  done
+}
+
+cmd_add() {
+  if (( $# == 1 )) && [[ "$1" == "-h" || "$1" == "--help" ]]; then
+    info "Usage: cloud-sync add <name> <remote_spec> <local_path>"
+    return 0
+  fi
+  if (( $# != 3 )); then
+    die "Usage: cloud-sync add <name> <remote_spec> <local_path>"
+  fi
+
+  local name="$1"
+  local remote_spec="$2"
+  local local_path="$3"
+
+  validate_target_name "$name"
+  validate_remote_spec "$remote_spec"
+  if [[ -z "$local_path" || "$local_path" == *$'\t'* || "$local_path" == *$'\n'* ]]; then
+    die "Invalid local path '$local_path'."
+  fi
+
+  load_targets
+  if [[ -n "${TARGET_REMOTES[$name]+x}" ]]; then
+    die "Target '$name' already exists in $TARGETS_FILE."
+  fi
+
+  mkdir -p "$CONFIG_DIR"
+  if [[ ! -f "$TARGETS_FILE" ]]; then
+    printf '# cloud-sync target registry: <name><TAB><remote_spec><TAB><local_path>\n' > "$TARGETS_FILE"
+  fi
+
+  printf '%s\t%s\t%s\n' "$name" "$remote_spec" "$local_path" >> "$TARGETS_FILE"
+
+  info "Added target '$name' ($remote_spec <-> $(expand_local_path "$local_path"))"
+}
+
+join_remote_path() {
+  local base="$1"
+  local child="$2"
+  if [[ "$base" == *: || "$base" == */ ]]; then
+    printf '%s%s' "$base" "$child"
+  else
+    printf '%s/%s' "$base" "$child"
+  fi
+}
+
+ensure_rclone_unlocked() {
+  if ! command -v rclone >/dev/null 2>&1; then
+    return 0
+  fi
+
+  local check_out=""
+  if check_out="$(rclone listremotes --long --ask-password=false 2>&1)"; then
+    return 0
+  fi
+
+  if [[ "$check_out" != *"unable to decrypt configuration"* && "$check_out" != *"RCLONE_CONFIG_PASS"* ]]; then
+    err "Failed to read rclone configuration: $check_out"
+    return 1
+  fi
+
+  if [[ -n "${RCLONE_CONFIG_PASS:-}" ]]; then
+    err "Failed to decrypt rclone configuration with RCLONE_CONFIG_PASS."
+    return 1
+  fi
+  if [[ -n "${RCLONE_PASSWORD_COMMAND:-}" ]]; then
+    err "Failed to decrypt rclone configuration with RCLONE_PASSWORD_COMMAND."
+    return 1
+  fi
+
+  local prompt_tty=0
+  local use_silent=1
+  if [[ -n "${CLOUD_SYNC_ALLOW_NONTTY_PASS:-}" ]]; then
+    prompt_tty=0
+    use_silent=0
+  elif [[ -t 0 ]]; then
+    prompt_tty=0
+    use_silent=1
+  elif ( : </dev/tty >/dev/tty ) 2>/dev/null; then
+    prompt_tty=1
+    use_silent=1
+  else
+    err "rclone configuration is encrypted, but no interactive terminal is available. Set RCLONE_CONFIG_PASS or RCLONE_PASSWORD_COMMAND."
+    return 1
+  fi
+
+  local attempt pass=""
+  for attempt in 1 2 3; do
+    if (( prompt_tty )); then
+      printf 'Enter rclone configuration password: ' >/dev/tty
+      if ! IFS= read -r -s pass </dev/tty; then
+        printf '\n' >/dev/tty
+        err "Aborted rclone password prompt."
+        return 1
+      fi
+      printf '\n' >/dev/tty
+    elif (( use_silent )); then
+      printf 'Enter rclone configuration password: ' >&2
+      if ! IFS= read -r -s pass; then
+        printf '\n' >&2
+        err "Aborted rclone password prompt."
+        return 1
+      fi
+      printf '\n' >&2
+    else
+      printf 'Enter rclone configuration password: ' >&2
+      if ! IFS= read -r pass; then
+        err "Aborted rclone password prompt."
+        return 1
+      fi
+    fi
+
+    if [[ -n "$pass" ]] && RCLONE_CONFIG_PASS="$pass" rclone listremotes --long --ask-password=false >/dev/null 2>&1; then
+      export RCLONE_CONFIG_PASS="$pass"
+      return 0
+    fi
+    err "Incorrect rclone configuration password (attempt $attempt/3)."
+  done
+
+  err "Failed to unlock encrypted rclone configuration after 3 attempts."
+  return 1
+}
+
+detect_remote_backend() {
+  local remote_name="$1"
+  local remotes_out
+  if ! remotes_out="$(rclone listremotes --long --ask-password=false 2>&1)"; then
+    err "Failed to query rclone remotes: $remotes_out"
+    return 1
+  fi
+
+  local line rname rtype
+  while IFS= read -r line; do
+    line="${line%$'\r'}"
+    if [[ "$line" =~ ^([^[:space:]:]+):[[:space:]]+([^[:space:]]+) ]]; then
+      rname="${BASH_REMATCH[1]}"
+      rtype="${BASH_REMATCH[2]}"
+      if [[ "$rname" == "$remote_name" ]]; then
+        printf '%s' "$rtype"
+        return 0
+      fi
+    fi
+  done <<< "$remotes_out"
+  return 0
+}
+
+scan_conflicts() {
+  local target="$1"
+  local local_path="$2"
+  if [[ ! -d "$local_path" ]]; then
+    return 0
+  fi
+
+  local -a conflicts=()
+  local cfile
+  while IFS= read -r -d '' cfile; do
+    conflicts+=("$cfile")
+  done < <(find "$local_path" -type f -name '*.conflict*' -print0 2>/dev/null | sort -z || true)
+
+  if (( ${#conflicts[@]} > 0 )); then
+    warn "Conflict file(s) detected in target '$target' ($local_path):"
+    for cfile in "${conflicts[@]}"; do
+      printf '  - %s\n' "$cfile" >&2
+    done
+    warn "Review and reconcile these conflict files, then delete the unwanted copy."
+    return 2
+  fi
+  return 0
+}
+
+assert_safe_dir_path() {
+  local label="$1"
+  local path="$2"
+  local normalized="${path%/}"
+  local home_norm="${HOME%/}"
+  local xdg_cfg="${XDG_CONFIG_HOME:-$HOME/.config}"
+  local xdg_data="${XDG_DATA_HOME:-$HOME/.local/share}"
+  local xdg_cache="${XDG_CACHE_HOME:-$HOME/.cache}"
+
+  if [[ -z "$path" || "$path" != /* || -z "$normalized" || \
+        "$normalized" == "$home_norm" || \
+        "$normalized" == "${xdg_cfg%/}" || \
+        "$normalized" == "${xdg_data%/}" || \
+        "$normalized" == "${xdg_cache%/}" || \
+        "$normalized" == "${home_norm}/.local" ]]; then
+    die "Refusing to operate on unsafe ${label}='${path}'."
+  fi
+}
+
+assert_safe_backup_root() {
+  assert_safe_dir_path "BACKUP_ROOT" "$BACKUP_ROOT"
+}
+
+cleanup_empty_backup_dir() {
+  local backup_dir="$1"
+  local target_backup_root="$2"
+  if [[ -d "$backup_dir" ]]; then
+    rmdir "$backup_dir" 2>/dev/null || true
+  fi
+  if [[ -d "$target_backup_root" ]]; then
+    rmdir "$target_backup_root" 2>/dev/null || true
+  fi
+}
+
+prune_expired_backups() {
+  local target_backup_root="$1"
+  assert_safe_backup_root
+  if [[ -d "$target_backup_root" ]]; then
+    find "$target_backup_root" -mindepth 1 -maxdepth 1 -type d -mtime "+${RETENTION_DAYS}" -exec rm -rf {} +
+    rmdir "$target_backup_root" 2>/dev/null || true
+  fi
+}
+
+usage_clean_backups() {
+  cat <<'EOF'
+Usage: cloud-sync clean-backups [--yes|-y] [--dry-run|-n] [<target>]
+
+Remove local timestamped backup directories under BACKUP_ROOT (or only for
+<target> when specified). Never modifies synced folders or rclone bisync state.
+
+Options:
+  --yes, -y      Skip interactive confirmation prompt
+  --dry-run, -n  List backup directories that would be removed without deleting
+  --help, -h     Show this help message
+EOF
+}
+
+run_target_sync() {
+  local target="$1"
+  local init_mode="$2"
+  local dry_run="$3"
+  local verbose="$4"
+
+  LAST_SYNC_STATUS="ERROR"
+
+  if ! command -v rclone >/dev/null 2>&1; then
+    err "rclone is not installed or not in PATH."
+    return 1
+  fi
+  if ! command -v flock >/dev/null 2>&1; then
+    err "flock is not installed or not in PATH."
+    return 1
+  fi
+
+  local remote_spec="${TARGET_REMOTES[$target]}"
+  local local_path="${TARGET_LOCALS[$target]}"
+  local remote_name="${remote_spec%%:*}"
+
+  mkdir -p "$LOCK_DIR"
+  local lock_file="$LOCK_DIR/${target}.lock"
+  local lock_fd
+  exec {lock_fd}>"$lock_file"
+  if ! flock -n "$lock_fd"; then
+    exec {lock_fd}>&-
+    err "Target '$target' is already syncing (lock held: $lock_file)."
+    return 1
+  fi
+
+  local rc=0
+  local backend=""
+  if ! backend="$(detect_remote_backend "$remote_name")"; then
+    exec {lock_fd}>&-
+    return 1
+  fi
+
+  local use_check_access=1
+  if (( init_mode )); then
+    local local_sentinel="${local_path%/}/${CHECK_FILENAME}"
+    local remote_sentinel
+    remote_sentinel="$(join_remote_path "$remote_spec" "$CHECK_FILENAME")"
+    if (( dry_run )); then
+      local remote_check=""
+      remote_check="$(rclone lsf --ask-password=false "$remote_sentinel" 2>/dev/null || true)"
+      if [[ ! -f "$local_sentinel" || -z "$remote_check" ]]; then
+        use_check_access=0
+        info "[dry-run] Init mode: skipping sentinel creation and --check-access preview ('$CHECK_FILENAME' not yet present on both sides)."
+      else
+        info "[dry-run] Init mode: skipping sentinel creation for '$local_sentinel' and '$remote_sentinel'."
+      fi
+    else
+      mkdir -p "$local_path"
+      if [[ ! -f "$local_sentinel" ]]; then
+        : > "$local_sentinel"
+        info "Created local sentinel: $local_sentinel"
+      fi
+      local remote_check=""
+      remote_check="$(rclone lsf --ask-password=false "$remote_sentinel" 2>/dev/null || true)"
+      if [[ -z "$remote_check" ]]; then
+        info "Creating remote sentinel: $remote_sentinel"
+        if ! rclone copyto "$local_sentinel" "$remote_sentinel"; then
+          err "Failed to create remote sentinel '$remote_sentinel' for target '$target'."
+          exec {lock_fd}>&-
+          return 1
+        fi
+      fi
+    fi
+  fi
+
+  assert_safe_backup_root
+  local target_backup_root="$BACKUP_ROOT/$target"
+  local timestamp
+  timestamp="$(date +%Y-%m-%d_%H-%M-%S)"
+  local backup_dir="$target_backup_root/$timestamp"
+  local suffix=1
+  while [[ -e "$backup_dir" ]]; do
+    backup_dir="$target_backup_root/${timestamp}_${suffix}"
+    suffix=$((suffix + 1))
+  done
+
+  if (( ! dry_run )); then
+    mkdir -p "$backup_dir"
+  fi
+
+  local -a bisync_args=(
+    bisync
+    "$remote_spec"
+    "$local_path"
+  )
+  if (( use_check_access )); then
+    bisync_args+=(--check-access --check-filename "$CHECK_FILENAME")
+  fi
+  bisync_args+=(
+    --max-delete "$MAX_DELETE"
+    --conflict-resolve newer
+    --conflict-loser num
+    --resilient
+    --recover
+    --backup-dir2 "$backup_dir"
+  )
+
+  if [[ "$backend" == "drive" ]]; then
+    bisync_args+=(--drive-skip-gdocs)
+  fi
+  if (( init_mode )); then
+    bisync_args+=(--resync)
+  fi
+  if (( dry_run )); then
+    bisync_args+=(--dry-run)
+  fi
+  if (( verbose )); then
+    bisync_args+=(-v)
+  fi
+
+  info "Syncing target '$target': $remote_spec <-> $local_path"
+  rc=0
+  rclone "${bisync_args[@]}" || rc=$?
+  if (( rc != 0 )); then
+    cleanup_empty_backup_dir "$backup_dir" "$target_backup_root"
+    err "Sync failed for target '$target' (rclone exited with status $rc)."
+    if (( ! init_mode )) && [[ ! -f "${local_path%/}/${CHECK_FILENAME}" ]]; then
+      warn "Target '$target' does not appear to be initialized yet (missing '${local_path%/}/${CHECK_FILENAME}'). Run: cloud-sync sync $target --init --dry-run && cloud-sync sync $target --init"
+    fi
+    exec {lock_fd}>&-
+    return 1
+  fi
+
+  cleanup_empty_backup_dir "$backup_dir" "$target_backup_root"
+  if [[ -d "$backup_dir" ]]; then
+    info "Local backup files preserved in: $backup_dir"
+  fi
+
+  if (( ! dry_run )); then
+    prune_expired_backups "$target_backup_root"
+  fi
+
+  local conflict_rc=0
+  scan_conflicts "$target" "$local_path" || conflict_rc=$?
+  if (( conflict_rc == 2 )); then
+    LAST_SYNC_STATUS="CONFLICT"
+  else
+    LAST_SYNC_STATUS="OK"
+  fi
+
+  exec {lock_fd}>&-
+  return 0
+}
+
+cmd_sync() {
+  local target="${1:-}"
+  if [[ -z "$target" || "$target" == "-h" || "$target" == "--help" ]]; then
+    usage_sync "${target:-<target>}"
+    return 0
+  fi
+  shift
+
+  local init_mode=0
+  local dry_run=0
+  local verbose=0
+  while (( $# > 0 )); do
+    case "$1" in
+      --init)
+        init_mode=1
+        ;;
+      --dry-run|-n)
+        dry_run=1
+        ;;
+      --verbose|-v)
+        verbose=1
+        ;;
+      -h|--help)
+        usage_sync "$target"
+        return 0
+        ;;
+      *)
+        die "Unknown option for 'sync': $1"
+        ;;
+    esac
+    shift
+  done
+
+  validate_target_name "$target"
+  load_targets
+  if [[ -z "${TARGET_REMOTES[$target]+x}" ]]; then
+    die "Unknown target '$target'. Check '$TARGETS_FILE' or run 'cloud-sync list'."
+  fi
+
+  ensure_rclone_unlocked || return 1
+  run_target_sync "$target" "$init_mode" "$dry_run" "$verbose"
+}
+
+cmd_all() {
+  local dry_run=0
+  local verbose=0
+  while (( $# > 0 )); do
+    case "$1" in
+      --dry-run|-n)
+        dry_run=1
+        ;;
+      --verbose|-v)
+        verbose=1
+        ;;
+      -h|--help)
+        usage_all
+        return 0
+        ;;
+      *)
+        die "Unknown option for 'all': $1"
+        ;;
+    esac
+    shift
+  done
+
+  load_targets
+  if (( ${#TARGET_NAMES[@]} == 0 )); then
+    info "No targets configured in $TARGETS_FILE."
+    return 0
+  fi
+
+  ensure_rclone_unlocked || return 1
+
+  local -A statuses=()
+  local any_error=0
+  local name
+  for name in "${TARGET_NAMES[@]}"; do
+    if ! run_target_sync "$name" 0 "$dry_run" "$verbose"; then
+      any_error=1
+    fi
+    statuses["$name"]="$LAST_SYNC_STATUS"
+  done
+
+  info ""
+  info "Sync Summary:"
+  printf '%-18s %s\n' "TARGET" "STATUS"
+  printf '%-18s %s\n' "------" "------"
+  for name in "${TARGET_NAMES[@]}"; do
+    printf '%-18s %s\n' "$name" "${statuses[$name]}"
+  done
+
+  if (( any_error )); then
+    return 1
+  fi
+  return 0
+}
+
+cmd_clean_backups() {
+  local yes_mode=0
+  local dry_run=0
+  local target=""
+
+  while (( $# > 0 )); do
+    case "$1" in
+      --yes|-y)
+        yes_mode=1
+        ;;
+      --dry-run|-n)
+        dry_run=1
+        ;;
+      -h|--help)
+        usage_clean_backups
+        return 0
+        ;;
+      -*)
+        die "Unknown option for clean-backups: $1"
+        ;;
+      *)
+        if [[ -n "$target" ]]; then
+          die "Too many arguments for clean-backups. Usage: cloud-sync clean-backups [--yes|-y] [--dry-run|-n] [<target>]"
+        fi
+        target="$1"
+        ;;
+    esac
+    shift
+  done
+
+  assert_safe_backup_root
+
+  local -a dirs=()
+  local d
+  if [[ -n "$target" ]]; then
+    validate_target_name "$target"
+    local target_dir="$BACKUP_ROOT/$target"
+    if [[ -d "$target_dir" ]]; then
+      while IFS= read -r -d '' d; do
+        dirs+=("$d")
+      done < <(find "$target_dir" -mindepth 1 -maxdepth 1 -type d -print0 2>/dev/null | sort -z || true)
+    fi
+  else
+    if [[ -d "$BACKUP_ROOT" ]]; then
+      while IFS= read -r -d '' d; do
+        dirs+=("$d")
+      done < <(find "$BACKUP_ROOT" -mindepth 2 -maxdepth 2 -type d -print0 2>/dev/null | sort -z || true)
+    fi
+  fi
+
+  if (( ${#dirs[@]} == 0 )); then
+    if [[ -n "$target" ]]; then
+      info "No backups to clean for target '$target' under $BACKUP_ROOT."
+    else
+      info "No backups to clean under $BACKUP_ROOT."
+    fi
+    return 0
+  fi
+
+  local count="${#dirs[@]}"
+  local label="directories"
+  if (( count == 1 )); then
+    label="directory"
+  fi
+
+  if (( dry_run )); then
+    info "[dry-run] Would remove $count backup $label:"
+    for d in "${dirs[@]}"; do
+      printf '  %s\n' "$d"
+    done
+    return 0
+  fi
+
+  if (( ! yes_mode )); then
+    info "The following $count backup $label will be removed:"
+    for d in "${dirs[@]}"; do
+      printf '  %s\n' "$d"
+    done
+    local reply=""
+    printf 'Remove %d backup %s? [y/N] ' "$count" "$label"
+    read -r reply || reply=""
+    case "$reply" in
+      y|Y|yes|YES)
+        ;;
+      *)
+        info "Aborted; no backups removed."
+        return 0
+        ;;
+    esac
+  fi
+
+  for d in "${dirs[@]}"; do
+    rm -rf -- "$d"
+  done
+
+  if [[ -n "$target" ]]; then
+    rmdir "$BACKUP_ROOT/$target" 2>/dev/null || true
+  else
+    find "$BACKUP_ROOT" -mindepth 1 -maxdepth 1 -type d -empty -delete 2>/dev/null || true
+  fi
+
+  info "Removed $count backup $label."
+}
+
+usage_uninstall() {
+  cat <<'EOF'
+Usage: cloud-sync uninstall [--purge] [--yes|-y] [--dry-run|-n]
+
+Remove ~/.local/bin/cloud-sync (when it is a symlink) and lock files from
+LOCK_DIR. Never modifies synced target folders or rclone configuration/state.
+
+Options:
+  --purge        Also remove configuration (~/.config/cloud-sync) and local
+                 backups (BACKUP_ROOT)
+  --yes, -y      Skip interactive confirmation prompt when using --purge
+  --dry-run, -n  List paths that would be removed without deleting any files
+  --help, -h     Show this help message
+EOF
+}
+
+cmd_uninstall() {
+  local purge_mode=0
+  local yes_mode=0
+  local dry_run=0
+
+  while (( $# > 0 )); do
+    case "$1" in
+      --purge)
+        purge_mode=1
+        ;;
+      --yes|-y)
+        yes_mode=1
+        ;;
+      --dry-run|-n)
+        dry_run=1
+        ;;
+      -h|--help)
+        usage_uninstall
+        return 0
+        ;;
+      *)
+        die "Unknown option for uninstall: $1"
+        ;;
+    esac
+    shift
+  done
+
+  assert_safe_dir_path "LOCK_DIR" "$LOCK_DIR"
+  if (( purge_mode )); then
+    assert_safe_dir_path "CONFIG_DIR" "$CONFIG_DIR"
+    assert_safe_dir_path "BACKUP_ROOT" "$BACKUP_ROOT"
+  fi
+
+  local -a symlinks_to_remove=()
+  local -a dirs_to_remove=()
+
+  if [[ -L "$BIN_DIR/cloud-sync" ]]; then
+    symlinks_to_remove+=("$BIN_DIR/cloud-sync")
+  fi
+
+  if [[ -d "$LOCK_DIR" ]]; then
+    dirs_to_remove+=("$LOCK_DIR")
+  fi
+
+  if (( purge_mode )); then
+    if [[ -d "$CONFIG_DIR" ]]; then
+      dirs_to_remove+=("$CONFIG_DIR")
+    fi
+    if [[ -d "$BACKUP_ROOT" ]]; then
+      dirs_to_remove+=("$BACKUP_ROOT")
+    fi
+  fi
+
+  if (( ${#symlinks_to_remove[@]} == 0 && ${#dirs_to_remove[@]} == 0 )); then
+    info "Nothing to remove; cloud-sync is already uninstalled."
+    return 0
+  fi
+
+  local item
+  if (( dry_run )); then
+    info "[dry-run] Would remove the following cloud-sync symlinks and directories:"
+    for item in "${symlinks_to_remove[@]}"; do
+      printf '  symlink: %s\n' "$item"
+    done
+    for item in "${dirs_to_remove[@]}"; do
+      printf '  dir:     %s\n' "$item"
+    done
+    return 0
+  fi
+
+  if (( purge_mode && ! yes_mode )); then
+    info "The following cloud-sync symlinks and directories will be removed:"
+    for item in "${symlinks_to_remove[@]}"; do
+      printf '  symlink: %s\n' "$item"
+    done
+    for item in "${dirs_to_remove[@]}"; do
+      printf '  dir:     %s\n' "$item"
+    done
+    local reply=""
+    printf 'Proceed with purge uninstall? [y/N] '
+    read -r reply || reply=""
+    case "$reply" in
+      y|Y|yes|YES)
+        ;;
+      *)
+        info "Aborted; nothing was removed."
+        return 0
+        ;;
+    esac
+  fi
+
+  for item in "${symlinks_to_remove[@]}"; do
+    rm -f -- "$item"
+    info "Removed symlink: $item"
+  done
+  for item in "${dirs_to_remove[@]}"; do
+    rm -rf -- "$item"
+    info "Removed directory: $item"
+  done
+
+  if (( purge_mode )); then
+    info "Uninstall complete (purged configuration and local backups). Synced target folders and rclone configuration/state were not modified."
+  else
+    info "Uninstall complete. Configuration ($CONFIG_DIR), local backups ($BACKUP_ROOT), synced target folders, and rclone configuration/state were preserved."
+    info "To also remove configuration and local backups, re-run with --purge."
+  fi
+}
+
+cmd_main() {
+  if (( $# == 0 )); then
+    usage_main
+    return 0
+  fi
+
+  local subcmd="$1"
+  shift
+  case "$subcmd" in
+    sync)
+      if (( $# == 0 )); then
+        die "Usage: cloud-sync sync <target> [--init] [--dry-run|-n] [--verbose|-v]"
+      fi
+      cmd_sync "$@"
+      ;;
+    all)
+      cmd_all "$@"
+      ;;
+    add)
+      cmd_add "$@"
+      ;;
+    list)
+      cmd_list "$@"
+      ;;
+    clean-backups)
+      cmd_clean_backups "$@"
+      ;;
+    uninstall)
+      cmd_uninstall "$@"
+      ;;
+    -h|--help|help)
+      usage_main
+      ;;
+    *)
+      die "Unknown subcommand '$subcmd'. Run 'cloud-sync --help' for usage."
+      ;;
+  esac
+}
+
+main() {
+  load_config
+  cmd_main "$@"
+}
+
+main "$@"

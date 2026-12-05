@@ -1,0 +1,17 @@
+# cloud-sync target registry (tab-separated)
+# Format: <name><TAB><remote_spec><TAB><local_path>
+# Installed to: ~/.config/cloud-sync/targets.tsv
+#
+# Rules:
+# - Blank lines and lines starting with '#' are ignored.
+# - <name> must match ^[a-z0-9][a-z0-9._-]*$ and cannot be "all".
+# - <remote_spec> uses standard rclone remote:path syntax.
+# - <local_path> supports leading ~ or $HOME expansion.
+# - Manual edits take effect immediately on the next `cloud-sync` run.
+
+# Examples (add targets with `cloud-sync add <name> <remote:path> <local_path>`,
+# or uncomment an entry below):
+# personal	gdrive:Documents/personal	$HOME/Documents/personal
+# work	onedrive:Work	$HOME/Documents/work
+# research	cernbox:research	$HOME/Documents/research
+# vault	protondrive:Vault	$HOME/Documents/vault

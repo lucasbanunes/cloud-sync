@@ -1,0 +1,19 @@
+# Temporary and editor files
+*.tmp
+*.swp
+*.swo
+*~
+.DS_Store
+
+# Local backup, cache, and lock scratch directories/files
+*.lock
+.cache/
+tmp/
+backups/
+cloud-sync-backups/
+
+# Local credential exports and personal config files (never commit)
+*client_secret*.json
+rclone.conf
+config.env
+targets.tsv
