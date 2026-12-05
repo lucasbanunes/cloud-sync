@@ -334,106 +334,6 @@ join_remote_path() {
   fi
 }
 
-ensure_rclone_unlocked() {
-  if ! command -v rclone >/dev/null 2>&1; then
-    return 0
-  fi
-
-  local check_out=""
-  if check_out="$(rclone listremotes --long --ask-password=false 2>&1)"; then
-    return 0
-  fi
-
-  if [[ "$check_out" != *"unable to decrypt configuration"* && "$check_out" != *"RCLONE_CONFIG_PASS"* ]]; then
-    err "Failed to read rclone configuration: $check_out"
-    return 1
-  fi
-
-  if [[ -n "${RCLONE_CONFIG_PASS:-}" ]]; then
-    err "Failed to decrypt rclone configuration with RCLONE_CONFIG_PASS."
-    return 1
-  fi
-  if [[ -n "${RCLONE_PASSWORD_COMMAND:-}" ]]; then
-    err "Failed to decrypt rclone configuration with RCLONE_PASSWORD_COMMAND."
-    return 1
-  fi
-
-  local prompt_tty=0
-  local use_silent=1
-  if [[ -n "${CLOUD_SYNC_ALLOW_NONTTY_PASS:-}" ]]; then
-    prompt_tty=0
-    use_silent=0
-  elif [[ -t 0 ]]; then
-    prompt_tty=0
-    use_silent=1
-  elif ( : </dev/tty >/dev/tty ) 2>/dev/null; then
-    prompt_tty=1
-    use_silent=1
-  else
-    err "rclone configuration is encrypted, but no interactive terminal is available. Set RCLONE_CONFIG_PASS or RCLONE_PASSWORD_COMMAND."
-    return 1
-  fi
-
-  local attempt pass=""
-  for attempt in 1 2 3; do
-    if (( prompt_tty )); then
-      printf 'Enter rclone configuration password: ' >/dev/tty
-      if ! IFS= read -r -s pass </dev/tty; then
-        printf '\n' >/dev/tty
-        err "Aborted rclone password prompt."
-        return 1
-      fi
-      printf '\n' >/dev/tty
-    elif (( use_silent )); then
-      printf 'Enter rclone configuration password: ' >&2
-      if ! IFS= read -r -s pass; then
-        printf '\n' >&2
-        err "Aborted rclone password prompt."
-        return 1
-      fi
-      printf '\n' >&2
-    else
-      printf 'Enter rclone configuration password: ' >&2
-      if ! IFS= read -r pass; then
-        err "Aborted rclone password prompt."
-        return 1
-      fi
-    fi
-
-    if [[ -n "$pass" ]] && RCLONE_CONFIG_PASS="$pass" rclone listremotes --long --ask-password=false >/dev/null 2>&1; then
-      export RCLONE_CONFIG_PASS="$pass"
-      return 0
-    fi
-    err "Incorrect rclone configuration password (attempt $attempt/3)."
-  done
-
-  err "Failed to unlock encrypted rclone configuration after 3 attempts."
-  return 1
-}
-
-detect_remote_backend() {
-  local remote_name="$1"
-  local remotes_out
-  if ! remotes_out="$(rclone listremotes --long --ask-password=false 2>&1)"; then
-    err "Failed to query rclone remotes: $remotes_out"
-    return 1
-  fi
-
-  local line rname rtype
-  while IFS= read -r line; do
-    line="${line%$'\r'}"
-    if [[ "$line" =~ ^([^[:space:]:]+):[[:space:]]+([^[:space:]]+) ]]; then
-      rname="${BASH_REMATCH[1]}"
-      rtype="${BASH_REMATCH[2]}"
-      if [[ "$rname" == "$remote_name" ]]; then
-        printf '%s' "$rtype"
-        return 0
-      fi
-    fi
-  done <<< "$remotes_out"
-  return 0
-}
-
 scan_conflicts() {
   local target="$1"
   local local_path="$2"
@@ -534,7 +434,6 @@ run_target_sync() {
 
   local remote_spec="${TARGET_REMOTES[$target]}"
   local local_path="${TARGET_LOCALS[$target]}"
-  local remote_name="${remote_spec%%:*}"
 
   mkdir -p "$LOCK_DIR"
   local lock_file="$LOCK_DIR/${target}.lock"
@@ -547,41 +446,26 @@ run_target_sync() {
   fi
 
   local rc=0
-  local backend=""
-  if ! backend="$(detect_remote_backend "$remote_name")"; then
-    exec {lock_fd}>&-
-    return 1
-  fi
 
   local use_check_access=1
   if (( init_mode )); then
-    local local_sentinel="${local_path%/}/${CHECK_FILENAME}"
-    local remote_sentinel
-    remote_sentinel="$(join_remote_path "$remote_spec" "$CHECK_FILENAME")"
     if (( dry_run )); then
-      local remote_check=""
-      remote_check="$(rclone lsf --ask-password=false "$remote_sentinel" 2>/dev/null || true)"
-      if [[ ! -f "$local_sentinel" || -z "$remote_check" ]]; then
-        use_check_access=0
-        info "[dry-run] Init mode: skipping sentinel creation and --check-access preview ('$CHECK_FILENAME' not yet present on both sides)."
-      else
-        info "[dry-run] Init mode: skipping sentinel creation for '$local_sentinel' and '$remote_sentinel'."
-      fi
+      use_check_access=0
+      info "[dry-run] Init mode: skipping sentinel creation and --check-access preview."
     else
+      local local_sentinel="${local_path%/}/${CHECK_FILENAME}"
+      local remote_sentinel
+      remote_sentinel="$(join_remote_path "$remote_spec" "$CHECK_FILENAME")"
       mkdir -p "$local_path"
       if [[ ! -f "$local_sentinel" ]]; then
         : > "$local_sentinel"
         info "Created local sentinel: $local_sentinel"
       fi
-      local remote_check=""
-      remote_check="$(rclone lsf --ask-password=false "$remote_sentinel" 2>/dev/null || true)"
-      if [[ -z "$remote_check" ]]; then
-        info "Creating remote sentinel: $remote_sentinel"
-        if ! rclone copyto "$local_sentinel" "$remote_sentinel"; then
-          err "Failed to create remote sentinel '$remote_sentinel' for target '$target'."
-          exec {lock_fd}>&-
-          return 1
-        fi
+      info "Ensuring remote sentinel exists: $remote_sentinel"
+      if ! rclone copyto --ignore-existing "$local_sentinel" "$remote_sentinel"; then
+        err "Failed to ensure remote sentinel '$remote_sentinel' for target '$target'."
+        exec {lock_fd}>&-
+        return 1
       fi
     fi
   fi
@@ -618,9 +502,6 @@ run_target_sync() {
     --backup-dir2 "$backup_dir"
   )
 
-  if [[ "$backend" == "drive" ]]; then
-    bisync_args+=(--drive-skip-gdocs)
-  fi
   if (( init_mode )); then
     bisync_args+=(--resync)
   fi
@@ -704,7 +585,6 @@ cmd_sync() {
     die "Unknown target '$target'. Check '$TARGETS_FILE' or run 'cloud-sync list'."
   fi
 
-  ensure_rclone_unlocked || return 1
   run_target_sync "$target" "$init_mode" "$dry_run" "$verbose"
 }
 
@@ -735,8 +615,6 @@ cmd_all() {
     info "No targets configured in $TARGETS_FILE."
     return 0
   fi
-
-  ensure_rclone_unlocked || return 1
 
   local -A statuses=()
   local any_error=0

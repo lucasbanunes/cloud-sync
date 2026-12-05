@@ -4,8 +4,8 @@ Manual, safe, bidirectional cloud-to-local folder synchronization for Linux buil
 
 - **One shared Bash engine** ([`bin/cloud-sync`](bin/cloud-sync)) installed into `~/.local/bin/cloud-sync` with explicit subcommands (`cloud-sync sync <target>`, `cloud-sync all`, `cloud-sync add`, `cloud-sync list`, `cloud-sync clean-backups`, `cloud-sync uninstall`) and zero script duplication.
 - **Cloud-agnostic target registry** (`~/.config/cloud-sync/targets.tsv`) using standard `rclone` `remote:path` syntax—starting with Google Drive (`gdrive`) and ready for future remotes (OneDrive, CERNBox, Proton Drive).
-- **Encrypted `rclone.conf` support**: prompts once interactively per run with hidden input (or honors `RCLONE_CONFIG_PASS` / `RCLONE_PASSWORD_COMMAND`), scopes `RCLONE_CONFIG_PASS` strictly to the active `cloud-sync` process, and fails fast when non-interactive.
-- **Defense-in-depth data-loss protection**: per-target `flock` locking, `--check-access` (`RCLONE_TEST` sentinel), `--max-delete` safety breaker (default `20%`), `--conflict-resolve newer --conflict-loser num`, `--resilient --recover`, Google Drive `--drive-skip-gdocs`, post-run `*.conflict*` reporting, and 30-day rolling timestamped local backups.
+- **Zero-secret encrypted `rclone.conf` support**: runs `rclone` directly in the foreground with terminal stdin/stdout/stderr attached so `rclone` prompts natively when `rclone.conf` is encrypted—`cloud-sync` never reads, stores, or exports passwords.
+- **Defense-in-depth data-loss protection**: per-target `flock` locking, `--check-access` (`RCLONE_TEST` sentinel), `--max-delete` safety breaker (default `20%`), `--conflict-resolve newer --conflict-loser num`, `--resilient --recover`, post-run `*.conflict*` reporting, and 30-day rolling timestamped local backups.
 
 ---
 
@@ -28,7 +28,7 @@ Runtime directories (outside Git):
   ~/.cache/rclone/bisync/                                    # rclone bisync listing state
 ```
 
-`cloud-sync` is a single entrypoint installed at `~/.local/bin/cloud-sync`. At runtime, `bin/cloud-sync` looks up `<target>` in `~/.config/cloud-sync/targets.tsv`, unlocks an encrypted `rclone.conf` once if needed, detects the remote backend type via `rclone listremotes --long --ask-password=false` (applying `--drive-skip-gdocs` only when the remote type is `drive`), and executes `rclone bisync` with all safety guards enabled.
+`cloud-sync` is a single entrypoint installed at `~/.local/bin/cloud-sync`. At runtime, `bin/cloud-sync` looks up `<target>` in `~/.config/cloud-sync/targets.tsv` and executes `rclone bisync` directly in the foreground with all safety guards enabled (with no extra `rclone` probe calls and all provider-specific options kept in `rclone.conf`).
 
 ---
 
@@ -70,10 +70,11 @@ Recommended answers during `rclone config`:
 - Configure as Shared Drive (Team Drive): **`n`**
 - Confirm (`y`) and quit (`q`)
 
-Verify the remote works:
+Enable `skip_gdocs = true` on the `gdrive` remote (see [Cloud-Specific Details & Config](#cloud-specific-details--config) for details) and verify the remote works:
 
 ```bash
-rclone listremotes --long
+rclone config update gdrive skip_gdocs=true config_refresh_token=false
+rclone config redacted gdrive
 rclone lsd gdrive:Documents
 ```
 
@@ -143,12 +144,38 @@ If one target fails during `cloud-sync all`, remaining targets still run, a fina
 
 ## Encrypted `rclone.conf` Support
 
-If you protect `~/.config/rclone/rclone.conf` with a configuration password (`rclone config` -> `s` **Set configuration password**), `cloud-sync` handles unlocking cleanly without hanging on swallowed prompts:
+If you protect `~/.config/rclone/rclone.conf` with a configuration password (`rclone config` -> `s` **Set configuration password**), `cloud-sync` delegates unlocking directly to `rclone`:
 
-- **Single interactive prompt per run:** When `RCLONE_CONFIG_PASS` and `RCLONE_PASSWORD_COMMAND` are unset, `cloud-sync sync` and `cloud-sync all` prompt once with hidden input (allowing up to 3 attempts) and reuse that unlocked session across every `rclone` invocation in the run (including all targets in `cloud-sync all`).
-- **Process-scoped credentials:** The prompted password is exported as `RCLONE_CONFIG_PASS` strictly for the active `cloud-sync` process and its child `rclone` calls. It is never passed on command-line arguments, never written to disk, and is automatically absent in your shell environment as soon as `cloud-sync` exits (on both success and failure).
-- **Pre-set environment variables:** If `RCLONE_CONFIG_PASS` or `RCLONE_PASSWORD_COMMAND` is already set in your environment, `cloud-sync` unlocks `rclone` with zero interactive prompts.
-- **Non-interactive safety:** Internal helper calls (`rclone listremotes --long`, `rclone lsf`) pass `--ask-password=false`. If no interactive terminal is available and neither environment variable is set, `cloud-sync` exits immediately with an actionable error instead of hanging.
+- **Direct foreground terminal prompting:** Every `rclone` command runs directly in the foreground with stdin, stdout, and stderr attached to your terminal. `rclone` displays its own password prompt and reads your password directly into its own memory.
+- **Zero credential handling in `cloud-sync`:** `cloud-sync` never prompts for, reads, stores, or exports `RCLONE_CONFIG_PASS` (or any other secret), so your password is never exposed in `/proc/<pid>/environ` or child utility processes.
+- **Expected prompt counts:** Because `cloud-sync` makes no extra `rclone` probe calls (`listremotes` or `lsf`), prompt counts are minimized to the exact number of `rclone` commands executed:
+  - `cloud-sync sync <target>` (normal or `--dry-run`): **1x** (`rclone bisync`)
+  - `cloud-sync sync <target> --init --dry-run`: **1x** (`rclone bisync --resync --dry-run`)
+  - `cloud-sync sync <target> --init`: **2x** (`rclone copyto --ignore-existing` for the remote sentinel, then `rclone bisync --resync`)
+  - `cloud-sync all`: **1x per target** (`rclone bisync` per registered target)
+- **Non-interactive behavior:** When invoked with closed stdin (e.g., `</dev/null`), `rclone` receives EOF immediately and exits non-zero without hanging, and `cloud-sync` reports `rclone`'s exit status cleanly.
+
+---
+
+## Cloud-Specific Details & Config
+
+`cloud-sync` stays provider-agnostic and does not inject backend-specific flags on the command line. Provider-specific tuning lives directly in each remote's section of `~/.config/rclone/rclone.conf`, making it easy to configure Google Drive alongside future remotes (such as OneDrive, CERNBox, or Proton Drive).
+
+### Google Drive (`gdrive`)
+
+Native Google Docs, Sheets, and Slides are cloud-only documents with no fixed binary size or hash—Google Drive dynamically exports them on download, which can trigger `rclone bisync` errors, repeated re-transfers, or spurious conflicts. Configure your `gdrive` remote to skip them natively in `rclone.conf`:
+
+```bash
+rclone config update gdrive skip_gdocs=true config_refresh_token=false
+```
+
+Passing `config_refresh_token=false` updates the remote configuration in place without re-triggering the browser OAuth flow for an already-authenticated token.
+
+Verify that `skip_gdocs = true` is saved under `[gdrive]` without printing your OAuth secrets:
+
+```bash
+rclone config redacted gdrive
+```
 
 ---
 
@@ -253,7 +280,7 @@ What is removed vs. preserved:
 
 ## Running Automated Tests
 
-An offline test suite verifies installation, uninstallation, single-entrypoint `cloud-sync` subcommand dispatch (with zero `sync-*` symlinks), encrypted `rclone.conf` unlocking and `RCLONE_CONFIG_PASS` process-lifetime isolation, target validation, Google Drive vs non-Drive flags, `--init`, `--dry-run`, `flock` concurrency protection, conflict warnings, `cloud-sync all` reporting, 30-day backup pruning, and `clean-backups` using an isolated temporary `HOME` and a mock `rclone` shim:
+An offline test suite verifies installation, uninstallation, single-entrypoint `cloud-sync` subcommand dispatch (with zero `sync-*` symlinks), direct foreground `rclone` stdin/stderr pass-through (with zero password handling or credential export in `cloud-sync`), target validation, provider-agnostic `rclone bisync` invocation (zero `listremotes`/`lsf` calls), `--init` (`copyto --ignore-existing`), `--dry-run`, `flock` concurrency protection, conflict warnings, `cloud-sync all` reporting, 30-day backup pruning, and `clean-backups` using an isolated temporary `HOME` and a mock `rclone` shim:
 
 ```bash
 bash tests/test-cloud-sync.sh

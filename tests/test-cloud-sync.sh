@@ -216,11 +216,15 @@ fi
 
 if [[ -n "${MOCK_REQUIRED_CONFIG_PASS:-}" ]]; then
   effective_pass="${RCLONE_CONFIG_PASS:-}"
-  if [[ -z "$effective_pass" && -n "${RCLONE_PASSWORD_COMMAND:-}" ]]; then
-    effective_pass="$(bash -c "$RCLONE_PASSWORD_COMMAND" 2>/dev/null || true)"
+  if [[ -z "$effective_pass" ]]; then
+    printf 'Enter configuration password:\n' >&2
+    if ! IFS= read -r effective_pass; then
+      printf 'Failed to read configuration password: EOF\n' >&2
+      exit 1
+    fi
   fi
   if [[ "$effective_pass" != "$MOCK_REQUIRED_CONFIG_PASS" ]]; then
-    printf 'CRITICAL: Failed to load config file: unable to decrypt configuration and not allowed to ask for password - set RCLONE_CONFIG_PASS to your configuration password\n' >&2
+    printf 'Failed to decrypt configuration: wrong password\n' >&2
     exit 1
   fi
 fi
@@ -229,23 +233,15 @@ cmd="${1:-}"
 shift || true
 
 case "$cmd" in
-  listremotes)
-    cat <<'REMOTES'
-gdrive:      drive
-onedrive:    onedrive
-cernbox:     webdav
-proton:      protondrive
-REMOTES
-    ;;
-  lsf)
-    remote_path="${1:-}"
-    if [[ -n "${MOCK_REMOTE_SENTINEL_EXISTS:-}" ]]; then
-      printf 'RCLONE_TEST\n'
-    fi
-    ;;
   copyto)
-    src="${1:-}"
-    dst="${2:-}"
+    pos_args=()
+    for arg in "$@"; do
+      if [[ "$arg" != -* ]]; then
+        pos_args+=("$arg")
+      fi
+    done
+    src="${pos_args[0]:-}"
+    dst="${pos_args[1]:-}"
     if [[ -n "${MOCK_COPYTO_LOG:-}" ]]; then
       printf '%s -> %s\n' "$src" "$dst" >> "$MOCK_COPYTO_LOG"
     fi
@@ -306,14 +302,17 @@ EOF
   local log="$sb/rclone.log"
   local out rc=0
 
-  # 1. Google Drive target includes --drive-skip-gdocs and all safety flags
+  # 1. Google Drive target omits --drive-skip-gdocs (configured in rclone.conf), makes 1 rclone call, and passes all safety flags
   : > "$log"
   rc=0
   out="$(run_in_sandbox "$sb" env MOCK_RCLONE_LOG="$log" cloud-sync sync alexandria 2>&1)" || rc=$?
   assert_eq "$rc" "0" "cloud-sync sync alexandria succeeds with mock rclone"
+  assert_eq "$(wc -l < "$log")" "1" "normal sync invokes rclone exactly once"
+  assert_not_contains "$(cat "$log")" "listremotes" "normal sync never calls rclone listremotes"
+  assert_not_contains "$(cat "$log")" "lsf " "normal sync never calls rclone lsf"
   local bisync_line
   bisync_line="$(grep '^bisync ' "$log" || true)"
-  assert_contains "$bisync_line" "--drive-skip-gdocs" "Drive target includes --drive-skip-gdocs"
+  assert_not_contains "$bisync_line" "--drive-skip-gdocs" "Drive target omits --drive-skip-gdocs from CLI args"
   assert_contains "$bisync_line" "--check-access" "bisync includes --check-access"
   assert_contains "$bisync_line" "--check-filename RCLONE_TEST" "bisync includes --check-filename RCLONE_TEST"
   assert_contains "$bisync_line" "--max-delete 20" "bisync includes --max-delete 20"
@@ -324,23 +323,26 @@ EOF
   assert_not_contains "$bisync_line" "--resync" "normal sync omits --resync"
   assert_not_contains "$bisync_line" "--dry-run" "normal sync omits --dry-run"
 
-  # 2. Non-Drive target omits --drive-skip-gdocs
+  # 2. Non-Drive target also omits --drive-skip-gdocs and makes 1 rclone call
   : > "$log"
   rc=0
   out="$(run_in_sandbox "$sb" env MOCK_RCLONE_LOG="$log" cloud-sync sync notes 2>&1)" || rc=$?
   assert_eq "$rc" "0" "cloud-sync sync notes (non-Drive) succeeds"
+  assert_eq "$(wc -l < "$log")" "1" "non-Drive sync invokes rclone exactly once"
   bisync_line="$(grep '^bisync ' "$log" || true)"
   assert_not_contains "$bisync_line" "--drive-skip-gdocs" "Non-Drive target omits --drive-skip-gdocs"
 
-  # 3. --dry-run / -n passes --dry-run
+  # 3. --dry-run / -n passes --dry-run and keeps --check-access
   : > "$log"
   rc=0
   out="$(run_in_sandbox "$sb" env MOCK_RCLONE_LOG="$log" cloud-sync sync alexandria -n 2>&1)" || rc=$?
   assert_eq "$rc" "0" "cloud-sync sync alexandria -n succeeds"
+  assert_eq "$(wc -l < "$log")" "1" "normal dry-run invokes rclone exactly once"
   bisync_line="$(grep '^bisync ' "$log" || true)"
   assert_contains "$bisync_line" "--dry-run" "-n passes --dry-run to rclone bisync"
+  assert_contains "$bisync_line" "--check-access" "normal dry-run enforces --check-access"
 
-  # 4. --init --dry-run does not create sentinels or copyto, but passes --resync --dry-run
+  # 4. --init --dry-run skips sentinels, lsf, copyto, and --check-access, passing --resync --dry-run
   rm -rf "$sb/home/Documents/alexandria"
   : > "$log"
   local copy_log="$sb/copyto.log"
@@ -348,24 +350,32 @@ EOF
   rc=0
   out="$(run_in_sandbox "$sb" env MOCK_RCLONE_LOG="$log" MOCK_COPYTO_LOG="$copy_log" cloud-sync sync alexandria --init --dry-run 2>&1)" || rc=$?
   assert_eq "$rc" "0" "cloud-sync sync alexandria --init --dry-run succeeds"
+  assert_eq "$(wc -l < "$log")" "1" "--init --dry-run invokes rclone exactly once"
+  assert_not_contains "$(cat "$log")" "listremotes" "--init --dry-run never calls rclone listremotes"
+  assert_not_contains "$(cat "$log")" "lsf " "--init --dry-run never calls rclone lsf"
   if [[ ! -e "$sb/home/Documents/alexandria/RCLONE_TEST" ]]; then
     pass "--init --dry-run does not create local sentinel"
   else
     fail "--init --dry-run should not create local sentinel"
   fi
   assert_eq "$(cat "$copy_log")" "" "--init --dry-run does not call rclone copyto"
+  assert_contains "$out" "skipping sentinel creation and --check-access preview" "--init --dry-run prints skip notice"
   bisync_line="$(grep '^bisync ' "$log" || true)"
   assert_contains "$bisync_line" "--resync" "--init --dry-run passes --resync"
   assert_contains "$bisync_line" "--dry-run" "--init --dry-run passes --dry-run"
-  assert_not_contains "$bisync_line" "--check-access" "--init --dry-run omits --check-access when sentinels do not exist yet"
+  assert_not_contains "$bisync_line" "--check-access" "--init --dry-run omits --check-access"
 
-  # 5. --init creates local dir, local sentinel, calls rclone copyto, and passes --resync
+  # 5. --init creates local dir, local sentinel, calls rclone copyto --ignore-existing (no lsf), and passes --resync --check-access
   : > "$log"
   : > "$copy_log"
   rc=0
   out="$(run_in_sandbox "$sb" env MOCK_RCLONE_LOG="$log" MOCK_COPYTO_LOG="$copy_log" cloud-sync sync alexandria --init 2>&1)" || rc=$?
   assert_eq "$rc" "0" "cloud-sync sync alexandria --init succeeds"
+  assert_eq "$(wc -l < "$log")" "2" "--init invokes rclone exactly twice (copyto and bisync)"
+  assert_not_contains "$(cat "$log")" "listremotes" "--init never calls rclone listremotes"
+  assert_not_contains "$(cat "$log")" "lsf " "--init never calls rclone lsf"
   assert_file_exists "$sb/home/Documents/alexandria/RCLONE_TEST" "--init creates local RCLONE_TEST sentinel"
+  assert_contains "$(grep '^copyto ' "$log" || true)" "--ignore-existing" "--init passes --ignore-existing to rclone copyto"
   assert_contains "$(cat "$copy_log")" "RCLONE_TEST -> gdrive:Documents/alexandria/RCLONE_TEST" "--init copies sentinel remotely via rclone copyto"
   bisync_line="$(grep '^bisync ' "$log" || true)"
   assert_contains "$bisync_line" "--resync" "--init passes --resync"
@@ -414,8 +424,10 @@ EOF
   assert_contains "$out" "OK" "cloud-sync all summary reports OK"
   assert_contains "$out" "ERROR" "cloud-sync all summary reports ERROR"
   assert_contains "$out" "CONFLICT" "cloud-sync all summary reports CONFLICT"
-  # Confirm research still ran even though notes failed before it
+  # Confirm research still ran even though notes failed before it, and exactly 3 rclone calls occurred
   assert_contains "$(cat "$log")" "bisync cernbox:research" "cloud-sync all continues syncing targets after a failure"
+  assert_eq "$(wc -l < "$log")" "3" "cloud-sync all invokes rclone once per target (3 total)"
+  assert_not_contains "$(cat "$log")" "listremotes" "cloud-sync all never calls rclone listremotes"
 }
 
 # ---------------------------------------------------------------------------
@@ -745,9 +757,9 @@ test_task_3_2_uninstaller() {
 }
 
 # ---------------------------------------------------------------------------
-# Encrypted rclone.conf password prompt tests
+# Direct foreground rclone authentication pass-through tests
 # ---------------------------------------------------------------------------
-test_encrypted_rclone_config_unlock() {
+test_direct_rclone_auth_passthrough() {
   local sb
   sb="$(new_sandbox t_enc)"
   install_mock_rclone "$sb"
@@ -765,74 +777,83 @@ EOF
   local secret="s3cr3t-rclone-pass-98765"
   local out rc=0
 
-  # 1. Wrong password followed by right password unlocks once and completes cloud-sync all
+  # 1. Direct stdin/stderr pass-through on cloud-sync sync without setting RCLONE_CONFIG_PASS
   : > "$log"
   : > "$env_log"
   rc=0
-  out="$(printf 'wrongpass\n%s\n' "$secret" | run_in_sandbox "$sb" env \
+  out="$(printf '%s\n' "$secret" | run_in_sandbox "$sb" env \
     MOCK_RCLONE_LOG="$log" \
     MOCK_PASS_ENV_LOG="$env_log" \
     MOCK_REQUIRED_CONFIG_PASS="$secret" \
-    CLOUD_SYNC_ALLOW_NONTTY_PASS=1 \
-    cloud-sync all 2>&1)" || rc=$?
-  assert_eq "$rc" "0" "cloud-sync all unlocks encrypted rclone config after retry and succeeds"
-  assert_contains "$out" "Incorrect rclone configuration password (attempt 1/3)" "reports wrong password retry"
-  assert_contains "$out" "Sync Summary:" "cloud-sync all finishes all targets after single unlock"
-  assert_contains "$(cat "$log")" "bisync gdrive:Documents/alexandria" "alexandria synced after unlock"
-  assert_contains "$(cat "$log")" "bisync onedrive:Notes" "notes synced after unlock without re-prompting"
-  assert_contains "$(cat "$env_log")" "bisync:SET" "child rclone receives RCLONE_CONFIG_PASS during execution"
+    cloud-sync sync alexandria 2>&1)" || rc=$?
+  assert_eq "$rc" "0" "cloud-sync sync alexandria passes stdin directly to rclone and succeeds"
+  assert_contains "$out" "Enter configuration password:" "rclone stderr prompt is forwarded directly to user"
+  assert_eq "$(wc -l < "$log")" "1" "encrypted sync invokes rclone exactly once"
+  assert_eq "$(cat "$env_log")" "bisync:UNSET" "cloud-sync never sets or exports RCLONE_CONFIG_PASS for sync"
   assert_not_contains "$(cat "$log")" "$secret" "password is never passed on rclone CLI arguments"
 
-  # 2. Pre-set valid RCLONE_CONFIG_PASS runs with zero prompts
+  # 2. Direct stdin/stderr pass-through on cloud-sync sync --init (2 prompts: copyto + bisync)
+  rm -rf "$sb/home/Documents/alexandria"
   : > "$log"
+  : > "$env_log"
+  rc=0
+  out="$(printf '%s\n%s\n' "$secret" "$secret" | run_in_sandbox "$sb" env \
+    MOCK_RCLONE_LOG="$log" \
+    MOCK_PASS_ENV_LOG="$env_log" \
+    MOCK_REQUIRED_CONFIG_PASS="$secret" \
+    cloud-sync sync alexandria --init 2>&1)" || rc=$?
+  assert_eq "$rc" "0" "cloud-sync sync alexandria --init succeeds with 2 direct rclone prompts"
+  assert_eq "$(wc -l < "$log")" "2" "encrypted --init invokes rclone twice (copyto + bisync)"
+  assert_not_contains "$(cat "$env_log")" ":SET" "cloud-sync never sets RCLONE_CONFIG_PASS during --init"
+  assert_contains "$(cat "$env_log")" "copyto:UNSET" "copyto runs with RCLONE_CONFIG_PASS unset"
+  assert_contains "$(cat "$env_log")" "bisync:UNSET" "bisync runs with RCLONE_CONFIG_PASS unset"
+
+  # 3. Direct stdin/stderr pass-through on cloud-sync all (1 prompt per target)
+  : > "$log"
+  : > "$env_log"
+  rc=0
+  out="$(printf '%s\n%s\n' "$secret" "$secret" | run_in_sandbox "$sb" env \
+    MOCK_RCLONE_LOG="$log" \
+    MOCK_PASS_ENV_LOG="$env_log" \
+    MOCK_REQUIRED_CONFIG_PASS="$secret" \
+    cloud-sync all 2>&1)" || rc=$?
+  assert_eq "$rc" "0" "cloud-sync all passes stdin directly to each target's rclone and succeeds"
+  assert_contains "$out" "Sync Summary:" "cloud-sync all finishes all targets"
+  assert_eq "$(wc -l < "$log")" "2" "encrypted cloud-sync all invokes rclone once per target"
+  assert_contains "$(cat "$log")" "bisync gdrive:Documents/alexandria" "alexandria synced via direct rclone pass-through"
+  assert_contains "$(cat "$log")" "bisync onedrive:Notes" "notes synced via direct rclone pass-through"
+  assert_not_contains "$(cat "$env_log")" ":SET" "cloud-sync never sets RCLONE_CONFIG_PASS during cloud-sync all"
+  assert_not_contains "$(cat "$log")" "$secret" "password is never passed on rclone CLI arguments during all"
+
+  # 4. Wrong password propagates rclone's non-zero failure cleanly
+  : > "$log"
+  : > "$env_log"
+  rc=0
+  out="$(printf 'wrongpass\n' | run_in_sandbox "$sb" env \
+    MOCK_RCLONE_LOG="$log" \
+    MOCK_PASS_ENV_LOG="$env_log" \
+    MOCK_REQUIRED_CONFIG_PASS="$secret" \
+    cloud-sync sync alexandria 2>&1)" || rc=$?
+  assert_eq "$rc" "1" "wrong password exits non-zero"
+  assert_contains "$out" "Failed to decrypt configuration: wrong password" "rclone wrong-password error is forwarded"
+  assert_contains "$out" "rclone exited with status 1" "cloud-sync reports rclone non-zero exit status on wrong password"
+  assert_eq "$(cat "$env_log")" "bisync:UNSET" "RCLONE_CONFIG_PASS remains unset on wrong password"
+
+  # 5. Non-interactive invocation with closed stdin (</dev/null) fails cleanly without hanging
+  : > "$log"
+  : > "$env_log"
   rc=0
   out="$(run_in_sandbox "$sb" env \
     MOCK_RCLONE_LOG="$log" \
-    MOCK_REQUIRED_CONFIG_PASS="$secret" \
-    RCLONE_CONFIG_PASS="$secret" \
-    cloud-sync sync alexandria 2>&1)" || rc=$?
-  assert_eq "$rc" "0" "cloud-sync sync alexandria succeeds with pre-set RCLONE_CONFIG_PASS"
-  assert_not_contains "$out" "Enter rclone configuration password" "no password prompt when RCLONE_CONFIG_PASS is set"
-
-  # 3. Pre-set valid RCLONE_PASSWORD_COMMAND runs with zero prompts
-  : > "$log"
-  rc=0
-  out="$(run_in_sandbox "$sb" env \
-    MOCK_RCLONE_LOG="$log" \
-    MOCK_REQUIRED_CONFIG_PASS="$secret" \
-    RCLONE_PASSWORD_COMMAND="printf '%s' '$secret'" \
-    cloud-sync sync alexandria 2>&1)" || rc=$?
-  assert_eq "$rc" "0" "cloud-sync sync alexandria succeeds with pre-set RCLONE_PASSWORD_COMMAND"
-  assert_not_contains "$out" "Enter rclone configuration password" "no password prompt when RCLONE_PASSWORD_COMMAND is set"
-
-  # 4. 3 wrong passwords fail cleanly
-  : > "$log"
-  rc=0
-  out="$(printf 'bad1\nbad2\nbad3\n' | run_in_sandbox "$sb" env \
-    MOCK_RCLONE_LOG="$log" \
-    MOCK_REQUIRED_CONFIG_PASS="$secret" \
-    CLOUD_SYNC_ALLOW_NONTTY_PASS=1 \
-    cloud-sync sync alexandria 2>&1)" || rc=$?
-  assert_eq "$rc" "1" "cloud-sync sync alexandria exits 1 after 3 wrong passwords"
-  assert_contains "$out" "Failed to unlock encrypted rclone configuration" "reports unlock failure after 3 attempts"
-
-  # 5. Non-interactive invocation without tty fails immediately without hanging
-  : > "$log"
-  rc=0
-  out="$(setsid --fork --wait env -i \
-    HOME="$sb/home" \
-    XDG_CONFIG_HOME="$sb/home/.config" \
-    XDG_DATA_HOME="$sb/home/.local/share" \
-    XDG_CACHE_HOME="$sb/home/.cache" \
-    PATH="$sb/mock-bin:$sb/home/.local/bin:/usr/local/bin:/usr/bin:/bin" \
-    MOCK_RCLONE_LOG="$log" \
+    MOCK_PASS_ENV_LOG="$env_log" \
     MOCK_REQUIRED_CONFIG_PASS="$secret" \
     cloud-sync sync alexandria </dev/null 2>&1)" || rc=$?
-  assert_eq "$rc" "1" "non-interactive encrypted sync exits 1 without hanging"
-  assert_contains "$out" "RCLONE_CONFIG_PASS" "non-interactive error mentions RCLONE_CONFIG_PASS"
-  assert_contains "$out" "RCLONE_PASSWORD_COMMAND" "non-interactive error mentions RCLONE_PASSWORD_COMMAND"
+  assert_eq "$rc" "1" "non-interactive encrypted sync with </dev/null exits 1 without hanging"
+  assert_contains "$out" "Failed to read configuration password: EOF" "rclone EOF error is forwarded"
+  assert_contains "$out" "rclone exited with status 1" "cloud-sync reports rclone non-zero exit status on EOF"
+  assert_eq "$(cat "$env_log")" "bisync:UNSET" "RCLONE_CONFIG_PASS remains unset on EOF"
 
-  # 6. Process-lifetime isolation of RCLONE_CONFIG_PASS on success
+  # 6. Caller environment has RCLONE_CONFIG_PASS unset after both success and failure
   : > "$log"
   : > "$env_log"
   local caller_env_state=""
@@ -842,39 +863,18 @@ EOF
       MOCK_RCLONE_LOG="$2" \
       MOCK_PASS_ENV_LOG="$3" \
       MOCK_REQUIRED_CONFIG_PASS="$1" \
-      CLOUD_SYNC_ALLOW_NONTTY_PASS=1 \
       cloud-sync sync alexandria >/dev/null 2>&1
     cmd_rc=$?
     printf "RC=%d PASS=%s\n" "$cmd_rc" "${RCLONE_CONFIG_PASS-UNSET}"
   ' _ "$secret" "$log" "$env_log")"
-  assert_eq "$caller_env_state" "RC=0 PASS=UNSET" "RCLONE_CONFIG_PASS is unset in caller shell after successful cloud-sync"
-  assert_contains "$(cat "$env_log")" "bisync:SET" "child rclone received RCLONE_CONFIG_PASS during successful run"
-  assert_not_contains "$(cat "$log")" "$secret" "password not present in CLI args after successful run"
+  assert_eq "$caller_env_state" "RC=0 PASS=UNSET" "RCLONE_CONFIG_PASS remains unset in caller shell after successful sync"
+  assert_eq "$(cat "$env_log")" "bisync:UNSET" "child rclone never received RCLONE_CONFIG_PASS from cloud-sync"
 
-  # 7. Process-lifetime isolation of RCLONE_CONFIG_PASS on failure after unlock
-  : > "$log"
-  : > "$env_log"
-  caller_env_state="$(run_in_sandbox "$sb" bash -c '
-    unset RCLONE_CONFIG_PASS
-    printf "%s\n" "$1" | env \
-      MOCK_RCLONE_LOG="$2" \
-      MOCK_PASS_ENV_LOG="$3" \
-      MOCK_REQUIRED_CONFIG_PASS="$1" \
-      MOCK_FAIL_REMOTE="gdrive:Documents/alexandria" \
-      CLOUD_SYNC_ALLOW_NONTTY_PASS=1 \
-      cloud-sync sync alexandria >/dev/null 2>&1
-    cmd_rc=$?
-    printf "RC=%d PASS=%s\n" "$cmd_rc" "${RCLONE_CONFIG_PASS-UNSET}"
-  ' _ "$secret" "$log" "$env_log")"
-  assert_eq "$caller_env_state" "RC=1 PASS=UNSET" "RCLONE_CONFIG_PASS is unset in caller shell after failed cloud-sync"
-  assert_contains "$(cat "$env_log")" "bisync:SET" "child rclone received RCLONE_CONFIG_PASS during failed run"
-  assert_not_contains "$(cat "$log")" "$secret" "password not present in CLI args after failed run"
-
-  # 8. Password is never persisted to any file under $HOME (config, locks, backups, synced dirs)
+  # 7. Password is never persisted to any file under $HOME (config, locks, backups, synced dirs)
   if grep -rnF "$secret" "$sb/home" >/dev/null 2>&1; then
-    fail "RCLONE_CONFIG_PASS must never be written to any file under HOME"
+    fail "Password must never be written to any file under HOME"
   else
-    pass "RCLONE_CONFIG_PASS is never written to any file under HOME"
+    pass "Password is never written to any file under HOME"
   fi
 }
 
@@ -883,7 +883,7 @@ test_task_2_2_bisync_execution
 test_task_2_3_backups_and_cleanup
 test_task_3_1_installer
 test_task_3_2_uninstaller
-test_encrypted_rclone_config_unlock
+test_direct_rclone_auth_passthrough
 
 printf '\nSummary: %d passed, %d failed\n' "$PASS_COUNT" "$FAIL_COUNT"
 if (( FAIL_COUNT > 0 )); then
