@@ -45,11 +45,11 @@ The CLI SHALL support `--init` to bootstrap first-time bidirectional sync for a 
 
 #### Scenario: Initialize a new target with sentinel and resync
 - **WHEN** the user runs `cloud-sync sync <target> --init`
-- **THEN** the CLI ensures the local directory exists, creates the `RCLONE_TEST` sentinel file on both the local and remote roots if missing, and runs `rclone bisync --resync` to establish the baseline listing
+- **THEN** the CLI ensures the local directory exists, creates the local `RCLONE_TEST` sentinel file if missing, uploads the remote `RCLONE_TEST` sentinel non-destructively via `rclone copyto --ignore-existing` (creating it if absent and leaving any existing remote sentinel untouched without pre-probing via `rclone lsf`), and runs `rclone bisync --resync` with `--check-access` to establish the baseline listing
 
 #### Scenario: Preview first-time initialization with --init --dry-run
-- **WHEN** the user runs `cloud-sync sync <target> --init --dry-run` and `RCLONE_TEST` does not yet exist on both sides
-- **THEN** the CLI does not create local or remote sentinel files, passes `--resync` and `--dry-run`, omits `--check-access` for the preview, and prints a notice that sentinel creation and `--check-access` were skipped for the dry-run preview
+- **WHEN** the user runs `cloud-sync sync <target> --init --dry-run`
+- **THEN** the CLI does not create local or remote sentinel files, makes no `rclone lsf` probe calls, passes `--resync` and `--dry-run`, omits `--check-access` for the preview, and prints a notice that sentinel creation and `--check-access` were skipped for the dry-run preview
 
 #### Scenario: Dry-run previews without side effects
 - **WHEN** the user runs `cloud-sync sync <target> --dry-run` or `cloud-sync all --dry-run`
@@ -64,7 +64,7 @@ Every bidirectional sync execution SHALL enforce concurrency locking, sentinel v
 
 #### Scenario: Guard against missing mount or mass deletion
 - **WHEN** `rclone bisync` runs for a target
-- **THEN** the CLI passes `--max-delete` (default `20`), `--conflict-resolve newer`, `--conflict-loser num`, `--resilient`, and `--recover`, and passes `--check-access` on every sync except `--init --dry-run` when `RCLONE_TEST` does not yet exist on both sides
+- **THEN** the CLI passes `--max-delete` (default `20`), `--conflict-resolve newer`, `--conflict-loser num`, `--resilient`, and `--recover`, and passes `--check-access` on every sync except `--init --dry-run`
 
 #### Scenario: Report real rclone exit status and first-time init hint on failure
 - **WHEN** `rclone bisync` exits with a non-zero status code
@@ -74,24 +74,24 @@ Every bidirectional sync execution SHALL enforce concurrency locking, sentinel v
 - **WHEN** a sync run completes and one or more `*.conflict*` files exist in the target's local directory
 - **THEN** the CLI prints a clear warning listing the conflict file paths so the user can review and reconcile them
 
-### Requirement: Encrypted rclone configuration support
-The CLI SHALL support password-encrypted `rclone.conf` files without hanging on hidden prompts, unlocking at most once per sync invocation via `RCLONE_CONFIG_PASS` / `RCLONE_PASSWORD_COMMAND` or a hidden interactive prompt, and scoping any prompted password strictly to the active `cloud-sync` process.
+### Requirement: Direct foreground rclone authentication pass-through
+The CLI SHALL delegate encrypted `rclone.conf` unlocking directly to `rclone` by executing every `rclone` command in the foreground with terminal stdin, stdout, and stderr attached, and SHALL NOT prompt for, store, or export `RCLONE_CONFIG_PASS` or other credentials.
 
-#### Scenario: Prompt once for encrypted rclone configuration across a sync or batch run
-- **WHEN** `rclone.conf` is encrypted, `RCLONE_CONFIG_PASS` and `RCLONE_PASSWORD_COMMAND` are unset, and the user runs `cloud-sync sync <target>` or `cloud-sync all` interactively
-- **THEN** the CLI prompts for the `rclone` configuration password with hidden input (allowing up to 3 attempts on incorrect input), verifies it, and executes all `rclone` calls for that run without re-prompting
+#### Scenario: Delegate encrypted rclone.conf prompting directly to rclone
+- **WHEN** `rclone.conf` is encrypted and the user runs `cloud-sync sync <target>` or `cloud-sync all` interactively
+- **THEN** the CLI runs each `rclone` command directly in the foreground without capturing stderr or passing `--ask-password=false`, allowing `rclone` to display its own password prompt and read directly from the user's terminal
 
-#### Scenario: Respect pre-set RCLONE_CONFIG_PASS or RCLONE_PASSWORD_COMMAND
-- **WHEN** `rclone.conf` is encrypted and a valid `RCLONE_CONFIG_PASS` or `RCLONE_PASSWORD_COMMAND` is already set in the environment
-- **THEN** the CLI unlocks `rclone` with zero interactive password prompts
+#### Scenario: Never set or export RCLONE_CONFIG_PASS inside cloud-sync
+- **WHEN** the user runs `cloud-sync sync <target>` or `cloud-sync all` without `RCLONE_CONFIG_PASS` set in the caller environment
+- **THEN** `cloud-sync` never prompts for a password itself, never sets or exports `RCLONE_CONFIG_PASS` in its own process or child processes, never passes credentials on command-line arguments, and never writes credentials to disk
 
-#### Scenario: Scope RCLONE_CONFIG_PASS strictly to the active cloud-sync process
-- **WHEN** the CLI prompts for and unlocks an encrypted `rclone.conf` during a `cloud-sync` invocation
-- **THEN** `RCLONE_CONFIG_PASS` is provided only to child `rclone` processes while `cloud-sync` is active, is unset/absent in the caller's environment after `cloud-sync` exits (on both success and failure), is never passed on command-line arguments, and is never written to any file under `$HOME`, `$CONFIG_DIR`, `$LOCK_DIR`, or `$BACKUP_ROOT`
+#### Scenario: Minimize prompt count by avoiding extra rclone helper calls
+- **WHEN** the user runs `cloud-sync sync <target>` (normal or `--dry-run`) or `cloud-sync sync <target> --init --dry-run`
+- **THEN** the CLI invokes `rclone` exactly once (`rclone bisync`) with no `rclone listremotes` or `rclone lsf` pre-calls, and during `cloud-sync sync <target> --init` invokes `rclone` at most twice (`rclone copyto --ignore-existing` and `rclone bisync`)
 
-#### Scenario: Fail cleanly when encrypted config has no interactive terminal
-- **WHEN** `rclone.conf` is encrypted, `RCLONE_CONFIG_PASS` and `RCLONE_PASSWORD_COMMAND` are unset, and no interactive terminal is available
-- **THEN** the CLI exits immediately with a non-zero status and an actionable error mentioning `RCLONE_CONFIG_PASS` or `RCLONE_PASSWORD_COMMAND` instead of hanging
+#### Scenario: Propagate rclone failure cleanly when non-interactive
+- **WHEN** `rclone.conf` is encrypted and `cloud-sync sync <target>` is invoked non-interactively with closed stdin (e.g., `</dev/null`)
+- **THEN** `rclone` exits non-zero upon EOF without hanging and the CLI reports `rclone`'s non-zero exit status
 
 ### Requirement: Timestamped local backups with automatic rolling retention
 The CLI SHALL direct locally overwritten or deleted files during sync into `~/.local/share/cloud-sync-backups/<target>/<timestamp>/` and prune expired backup subdirectories older than `RETENTION_DAYS` (default `30`) after successful non-dry-run syncs.
